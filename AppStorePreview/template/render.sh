@@ -1,14 +1,13 @@
 #!/bin/zsh
-# 英語で撮った画面（captures/）に各言語の見出しを付けて、App Store 用のスクリーンショットを書き出す。
+# 撮影した画面に各言語の見出しを付けて、App Store 用のスクリーンショットを書き出す。
 #   ./render.sh                 全言語・全端末
 #   ./render.sh en de           指定した言語だけ
 #   DEVICES_ONLY=ipad ./render.sh   指定した端末だけ（iphone63 / ipad / duo）
-# 出力: ../localized/<言語>/<端末>/<画面>.jpg
+# 出力: ../<端末>/<画面>.jpg（日本語）、../localized/<言語>/<端末>/<画面>.jpg
 set -euo pipefail
 
 cd "${0:A:h}"
 EDGE="/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
-OUT="../localized"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
@@ -27,14 +26,20 @@ else
 fi
 
 for lang in $LANGS; do
+  captures="$PWD/captures"
+  out="../localized/$lang"
+  if [[ "$lang" == "ja" ]]; then
+    captures="$captures/ja"
+    out=".."
+  fi
   for entry in $DEVICES; do
     read device folder width height scale <<< "$entry"
     # DEVICES_ONLY="iphone63 ipad" のように指定すると、その端末だけ書き出す
     if [[ -n "${DEVICES_ONLY:-}" && " $DEVICES_ONLY " != *" $device "* ]]; then continue; fi
-    mkdir -p "$OUT/$lang/$folder"
+    mkdir -p "$out/$folder"
     for i in {1..${#SCREENS}}; do
       screen=${SCREENS[$i]}
-      shot="$PWD/captures/${device}_${screen}.png"
+      shot="$captures/${device}_${screen}.png"
       [[ -f "$shot" ]] || { echo "撮影画像がありません: $shot" >&2; exit 1; }
       png="$TMP/out.png"
       # 普段使いの Edge と取り合わないよう専用のプロファイルで開き、たまに失敗するので 3 回まで試す
@@ -50,7 +55,7 @@ for lang in $LANGS; do
       done
       [[ -s "$png" ]] || { echo "書き出しに失敗しました: $lang $device $screen" >&2; exit 1; }
       # 透過なしの JPEG にする（App Store Connect はアルファ付きを受け付けない）
-      sips -s format jpeg -s formatOptions 92 "$png" --out "$OUT/$lang/$folder/$screen.jpg" >/dev/null
+      sips -s format jpeg -s formatOptions 92 "$png" --out "$out/$folder/$screen.jpg" >/dev/null
     done
   done
   echo "$lang 完了"

@@ -32,6 +32,7 @@
     text-wrap: balance;
     text-shadow: 0 0.04em 0.12em rgba(0, 0, 0, 0.15);
   }
+  :lang(ja) #title { white-space: pre; }
   :lang(ko) #title, :lang(ko) #subtitle { word-break: keep-all; }
   #device {
     position: absolute; left: 50%; transform: translateX(-50%);
@@ -80,7 +81,10 @@
 
   const deviceEl = document.getElementById("device");
   deviceEl.style.top = `${L.top * H}px`;
-  deviceEl.style.width = unit(L.width);
+  // 画面下部の操作ボタンまで収める。撮影画像は書き出し先と同じ縦横比。
+  const availableHeight = (1 - L.top - 0.015) * H - 2 * L.bezel * W;
+  const maxWidth = availableHeight * W / H + 2 * L.bezel * W;
+  deviceEl.style.width = `${Math.min(L.width * W, maxWidth)}px`;
   deviceEl.style.padding = unit(L.bezel);
   deviceEl.style.borderRadius = unit(L.radius + L.bezel);
   const img = document.getElementById("shot");

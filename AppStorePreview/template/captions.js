@@ -1,4 +1,4 @@
-// App Store スクリーンショットの見出し（日本語以外）。画面の順番は SCREENS と同じ。
+// App Store スクリーンショットの見出し。画面の順番は SCREENS と同じ。
 // [見出し, 小見出し] の組。見出しは長ければ自動で縮小・改行される
 const SCREENS = [
   { id: "01_result", color: ["#ff6a3d", "#ffb86b"] },
@@ -9,6 +9,13 @@ const SCREENS = [
 ];
 
 const CAPTIONS = {
+  "ja": [
+    ["見つからない間違い、\n教えます", "撮って、重ねるだけで答えに⭕"],
+    ["重ねると、\n違いが浮かび上がる", "同じ所は黒く、違う所だけ色が残る"],
+    ["指で動かして\nぴったり重ねる", "ドラッグ・ピンチ・回転でかんたん"],
+    ["2 つの絵の\n四隅を合わせるだけ", "斜めに撮った写真もまっすぐに補正"],
+    ["どこが違うか\nひと目でわかる", "間違いを拡大して見比べられる"],
+  ],
   "en": [
     ["Every difference, found", "Snap, overlay, and the answers get circled ⭕"],
     ["Overlay them and the differences pop out", "Matching areas turn black — only differences stay in color"],
