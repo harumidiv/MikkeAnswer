@@ -6,8 +6,10 @@
 //  重い画像処理はすべて Metal（独自カーネル + Metal Performance Shaders）で行う。
 //
 //  0. 傾き補正   : 輪郭の向きの分布から画像の傾きを求め、回転してまっすぐにする
-//  1. 領域確定   : Vision の四角形検出で 2 つの絵の枠を探し、四隅から遠近補正して切り出す。
-//                  枠が見つからなければ、画像を自分自身とずらして照合する方式で範囲を求める
+//  1. 領域確定   : Vision の四角形検出（枠のある絵）と、画像を自分自身とずらして照合する方式で
+//                  A → B の対応の候補を作り、最も広く輪郭が一致するものを選ぶ。
+//                  その対応で 2 枚の輪郭が一致する部分の境界（枠・絵の縁の直線、なければ絵の中身の始まり）を
+//                  求め直して、2 つの絵の範囲とする
 //  2. 位置合わせ : Vision の画像位置合わせ（射影変換）で B を A に重ね、
 //                  残りのずれをタイルごとの局所テンプレートマッチングで補正する
 //  3. 差分       : 照明補正 + 近傍最小色差 → 二値化 → 収縮・膨張 → 連結成分を間違いとして抽出
@@ -296,6 +298,7 @@ nonisolated final class DifferenceDetector: @unchecked Sendable {
 
         // 1. 2 つの絵の範囲を確定（作業画素 → 傾き補正後の画像 への変換 mapA / mapB として表す）
         let pair: PicturePair
+        var regions: (a: [CGPoint], b: [CGPoint])?
         if let manualRegions {
             let toSIMD = { (points: [CGPoint]) in points.map { SIMD2(Double($0.x), Double($0.y)) } }
             guard let manual = rectifiedPair(quadA: toSIMD(manualRegions.a), quadB: toSIMD(manualRegions.b)) else {
@@ -307,12 +310,14 @@ nonisolated final class DifferenceDetector: @unchecked Sendable {
                 ? try betterAligned(manual, refined.pair, source: source)
                 : manual
         } else {
-            pair = try locatePictures(in: source, image: straightened)
+            let located = try locatePictures(in: source, image: straightened)
+            pair = located.pair
+            regions = located.regions
         }
         return try detectDifferences(source: source, straightened: straightened, deskew: deskew,
                                      rotationDegrees: rotationDegrees, pair: pair,
                                      fixedTrim: manualRegions == nil ? nil : CGRect(x: 0, y: 0, width: pair.width, height: pair.height),
-                                     options: options, start: start)
+                                     regions: regions, options: options, start: start)
     }
 
     /// ユーザーが 2 つの絵を重ね合わせるための下準備。指定された範囲を A の大きさに遠近補正して切り出し、
@@ -385,8 +390,10 @@ nonisolated final class DifferenceDetector: @unchecked Sendable {
 
     /// 2 つの絵の範囲が決まった後の処理（位置合わせの仕上げ → 差分 → 間違いの抽出）
     /// - Parameter fixedTrim: 間違いを探す範囲（作業画素）。nil なら 2 枚がよく重なる部分を自動で求める
+    /// - Parameter regions: 結果として返す 2 つの絵の範囲（傾き補正後の画像上の四隅）。nil なら間違いを探した範囲を返す
     private func detectDifferences(source: MTLTexture, straightened: CGImage, deskew: Homography,
                                    rotationDegrees: Double, pair: PicturePair, fixedTrim: CGRect?,
+                                   regions: (a: [CGPoint], b: [CGPoint])? = nil,
                                    options: DetectionOptions, start: Date) throws -> DetectionResult {
         let workW = pair.width, workH = pair.height
         let workSize = SIMD2<Float>(Float(workW), Float(workH))
@@ -536,7 +543,8 @@ nonisolated final class DifferenceDetector: @unchecked Sendable {
             throw DetectionError.resourceCreationFailed
         }
         return DetectionResult(alignedA: alignedA, alignedB: alignedB, straightenedImage: straightened,
-                               rotationDegrees: rotationDegrees, regionA: cornersA, regionB: cornersB,
+                               rotationDegrees: rotationDegrees, regionA: regions?.a ?? cornersA,
+                               regionB: regions?.b ?? cornersB,
                                differences: differences, elapsed: Date().timeIntervalSince(start))
     }
 
@@ -617,8 +625,12 @@ nonisolated final class DifferenceDetector: @unchecked Sendable {
 
     /// 2 つの絵の範囲を求め、Vision の画像位置合わせで B を A にぴったり重ねた変換を返す。
     /// 四角形検出（枠のある絵）と、自分自身とずらして照合する方式の両方で候補を作り、
-    /// 2 枚の輪郭が最もよく重なるものを選ぶ
-    private func locatePictures(in source: MTLTexture, image: CGImage) throws -> PicturePair {
+    /// A → B の対応で最も広い範囲の輪郭が一致するものを選ぶ。
+    /// その対応で 2 枚の輪郭が一致する部分の境界を求め直し、その範囲で切り出し直す
+    /// - Returns: pair … 間違いを探すための切り出し（求め直した範囲より少し広い。外側は間違いを探すときに削る）
+    ///   regions … 求め直した 2 つの絵の範囲（傾き補正後の画像上の四隅。範囲調整画面の初期位置になる）。求められなければ nil
+    private func locatePictures(in source: MTLTexture,
+                                image: CGImage) throws -> (pair: PicturePair, regions: (a: [CGPoint], b: [CGPoint])?) {
         var candidates: [PicturePair] = []
         if let framed = try detectFramedPictures(in: image) {
             candidates.append(framed)
@@ -630,11 +642,114 @@ nonisolated final class DifferenceDetector: @unchecked Sendable {
             let refined = try refineWithVision(source: source, pair: shifted)
             if refined.correction.isFinite { candidates.append(refined.pair) }
         }
-        let errors = try candidates.map { try alignmentError(of: $0, source: source) }
-        guard let best = errors.indices.min(by: { errors[$0] < errors[$1] }) else {
-            throw DetectionError.regionsNotFound
+        guard !candidates.isEmpty else { throw DetectionError.regionsNotFound }
+        // 候補ごとに切り出す範囲が違うので、重なりの割合ではなく、共通の範囲で一致する輪郭の量で比べる
+        // （範囲の一部だけを切り出した候補は、割合では良く見えても一致する量は少ない）
+        let scores = try coverageScores(of: candidates, source: source)
+        let best = scores.indices.max(by: { scores[$0] < scores[$1] })!
+        let chosen = candidates[best]
+
+        // 選んだ候補と重なる候補の A の範囲を合わせて、範囲を探す手がかりにする
+        // （枠の検出が絵の一部だけを囲んでいた場合も、ずらして照合した範囲で補える）
+        let transfer = Homography(matrix: chosen.mapB.matrix * chosen.mapA.matrix.inverse)
+        let chosenBox = Self.boundingBox(Self.corners(of: chosen).map(chosen.mapA.apply))
+        let seedPoints = candidates.flatMap { c -> [SIMD2<Double>] in
+            let points = Self.corners(of: c).map(c.mapA.apply)
+            return Self.boundingBox(points).intersects(chosenBox) ? points : []
         }
-        return candidates[best]
+        var seed = Self.boundingBox(seedPoints)
+        var quadA: [SIMD2<Double>]?
+        var sideIsLine = [Bool](repeating: false, count: 4)
+        // 広げた範囲の端まで絵が続いていたら、見つけた範囲を手がかりにもう一度探す
+        for _ in 0..<2 {
+            guard let found = try estimateRegion(source: source, transfer: transfer, seed: seed) else { break }
+            quadA = found.quad
+            sideIsLine = found.sideIsLine
+            let box = Self.boundingBox(found.quad)
+            let grown = box.minX < seed.minX - 0.1 * seed.width || box.maxX > seed.maxX + 0.1 * seed.width
+                || box.minY < seed.minY - 0.1 * seed.height || box.maxY > seed.maxY + 0.1 * seed.height
+            guard grown else { break }
+            seed = box
+        }
+        guard let quadA, let exact = rectifiedPair(quadA: quadA, quadB: quadA.map(transfer.apply)) else {
+            return (chosen, nil)
+        }
+        let refined = try refineWithVision(source: source, pair: exact)
+        let aligned = refined.correction.isFinite ? try betterAligned(exact, refined.pair, source: source) : exact
+        let corners = Self.corners(of: aligned)
+        func points(_ map: Homography) -> [CGPoint] {
+            corners.map { CGPoint(x: map.apply($0).x, y: map.apply($0).y) }
+        }
+        // 絵の中身の始まりで決めた辺は、絵の端に接した間違い（片方にだけある草むらなど）で内側にずれやすく、
+        // その間違いが端の差分として除かれてしまうので、間違いを探す切り出しは少し広げる
+        // （外側の合わない部分は間違いを探すときに削る）。枠などの線で決まった辺は広げない
+        let ratios = SIMD4<Double>(sideIsLine.map { $0 ? 0 : 0.04 })
+        return (expanded(aligned, by: ratios, source: source), (points(aligned.mapA), points(aligned.mapB)))
+    }
+
+    /// 切り出しの各辺（左・上・右・下）を、A と B が画像の内側に収まる範囲で、大きさの ratios 倍まで外側に広げる
+    private func expanded(_ pair: PicturePair, by ratios: SIMD4<Double>, source: MTLTexture) -> PicturePair {
+        let w = Double(pair.width), h = Double(pair.height)
+        let sourceW = Double(source.width), sourceH = Double(source.height)
+        func fits(_ points: [SIMD2<Double>]) -> Bool {
+            points.allSatisfy { p in
+                [pair.mapA.apply(p), pair.mapB.apply(p)].allSatisfy { q in
+                    q.x >= -1 && q.y >= -1 && q.x <= sourceW + 1 && q.y <= sourceH + 1
+                }
+            }
+        }
+        // 左・上・右・下
+        var margin = SIMD4<Double>(w, h, w, h) * ratios
+        for side in 0..<4 {
+            for _ in 0..<8 {
+                let x0 = -margin[0], y0 = -margin[1], x1 = w + margin[2], y1 = h + margin[3]
+                let edge: [SIMD2<Double>] = (0...8).map { i in
+                    let t = Double(i) / 8
+                    return [SIMD2(x0, y0 + (y1 - y0) * t), SIMD2(x0 + (x1 - x0) * t, y0),
+                            SIMD2(x1, y0 + (y1 - y0) * t), SIMD2(x0 + (x1 - x0) * t, y1)][side]
+                }
+                if fits(edge) { break }
+                margin[side] = margin[side] < 1 ? 0 : margin[side] / 2
+            }
+        }
+        margin = margin.rounded(.down)
+        let offset = Homography.translation(SIMD2(-margin[0], -margin[1]))
+        return PicturePair(mapA: Homography(matrix: pair.mapA.matrix * offset.matrix),
+                           mapB: Homography(matrix: pair.mapB.matrix * offset.matrix),
+                           width: pair.width + Int(margin[0] + margin[2]), height: pair.height + Int(margin[1] + margin[3]))
+    }
+
+    /// 作業画素の四隅（左上・右上・右下・左下）
+    private static func corners(of pair: PicturePair) -> [SIMD2<Double>] {
+        [SIMD2(0, 0), SIMD2(Double(pair.width), 0), SIMD2(Double(pair.width), Double(pair.height)),
+         SIMD2(0, Double(pair.height))]
+    }
+
+    private static func boundingBox(_ points: [SIMD2<Double>]) -> CGRect {
+        let xs = points.map(\.x), ys = points.map(\.y)
+        return CGRect(x: xs.min()!, y: ys.min()!, width: xs.max()! - xs.min()!, height: ys.max()! - ys.min()!)
+    }
+
+    /// 各候補の A → B の対応で、全候補の A の範囲を囲む共通の範囲の輪郭がどれだけ一致するか（一致する輪郭の画素数）
+    private func coverageScores(of candidates: [PicturePair], source: MTLTexture) throws -> [Float] {
+        let union = Self.boundingBox(candidates.flatMap { c in Self.corners(of: c).map(c.mapA.apply) })
+        let box = union.insetBy(dx: -0.05 * union.width, dy: -0.05 * union.height)
+            .intersection(CGRect(x: 0, y: 0, width: source.width, height: source.height))
+        guard !box.isNull, box.width >= 16, box.height >= 16 else { return candidates.map { _ in 0 } }
+        let scale = min(1, 512 / Double(max(box.width, box.height)))
+        let width = max(16, Int((Double(box.width) * scale).rounded()))
+        let height = max(16, Int((Double(box.height) * scale).rounded()))
+        let mapA = Homography(matrix: simd_double3x3(rows: [
+            SIMD3(Double(box.width) / Double(width), 0, Double(box.minX)),
+            SIMD3(0, Double(box.height) / Double(height), Double(box.minY)),
+            SIMD3(0, 0, 1),
+        ]))
+        return try candidates.map { c in
+            let transfer = c.mapB.matrix * c.mapA.matrix.inverse
+            let agreement = try edgeAgreement(source: source, mapA: mapA, mapB: Homography(matrix: transfer * mapA.matrix),
+                                              width: width, height: height, sigma: 1, tolerance: 3)
+            return Float(agreement.agrees.reduce(0) { $0 + Int($1) })
+        }
     }
 
     /// 2 つの候補のうち、2 枚の輪郭がよく重なる（ずれが小さい）ほうを返す
@@ -749,6 +864,435 @@ nonisolated final class DifferenceDetector: @unchecked Sendable {
         guard let mapA = Homography.fit(from: rectCorners, to: quadA, normalization: normalization),
               let mapB = Homography.fit(from: rectCorners, to: quadB, normalization: normalization) else { return nil }
         return PicturePair(mapA: mapA, mapB: mapB, width: width, height: height)
+    }
+
+    // MARK: - 1b. 絵の範囲の仕上げ
+
+    private struct EdgeAgreement {
+        /// 画素ごとの輪郭の数（A・B それぞれで 1）
+        var edges: [UInt8]
+        /// そのうち、相手側の同じ位置にも輪郭があるものの数
+        var agrees: [UInt8]
+        /// 弱い輪郭（絵の地の色と紙の色の境目など）も含めて、2 枚で一致する輪郭があるか
+        var weakAgrees: [Bool]
+        /// 弱い輪郭も含めた輪郭があるか
+        var weakEdges: [Bool]
+    }
+
+    /// mapA / mapB で切り出した 2 枚の輪郭（勾配）を比べる。
+    /// わずかな位置ずれを許すため、相手側は近傍 tolerance² の最大値と比べる
+    private func edgeAgreement(source: MTLTexture, mapA: Homography, mapB: Homography, width: Int, height: Int,
+                               sigma: Float, tolerance: Int) throws -> EdgeAgreement {
+        let identity = DisplacementField.constant(.zero, size: SIMD2(Float(width), Float(height)))
+        let crops = try (0..<2).map { _ in try makeTexture(width: width, height: height, format: .rgba8Unorm) }
+        let raw = try (0..<2).map { _ in try makeTexture(width: width, height: height, format: .r32Float) }
+        let gradients = try (0..<2).map { _ in try makeTexture(width: width, height: height, format: .r32Float) }
+        let spread = try (0..<2).map { _ in try makeTexture(width: width, height: height, format: .r32Float) }
+        try run { cb in
+            for (i, map) in [mapA, mapB].enumerated() {
+                try encodeWarp(cb, source: source, destination: crops[i], homography: map, field: identity)
+                try encodeGradient(cb, source: crops[i], destination: raw[i])
+                gaussian(sigma: sigma).encode(commandBuffer: cb, sourceTexture: raw[i], destinationTexture: gradients[i])
+                MPSImageAreaMax(device: device, kernelWidth: tolerance, kernelHeight: tolerance)
+                    .encode(commandBuffer: cb, sourceTexture: gradients[i], destinationTexture: spread[i])
+            }
+        }
+        let gA = readFloats(gradients[0]), gB = readFloats(gradients[1])
+        let sA = readFloats(spread[0]), sB = readFloats(spread[1])
+        let count = width * height
+        let level = max(0.25, (gA.reduce(0, +) + gB.reduce(0, +)) / Float(2 * count))
+        // 弱い輪郭のしきい値は、平坦な部分のノイズ（勾配の中央値）より十分大きくする
+        var sample = stride(from: 0, to: count, by: max(1, count / 4096)).map { gA[$0] }
+        sample.sort()
+        let weakLevel = min(level, max(0.08, sample[sample.count / 2] * 4))
+        var edges = [UInt8](repeating: 0, count: count)
+        var agrees = [UInt8](repeating: 0, count: count)
+        var weakEdges = [Bool](repeating: false, count: count)
+        var weakAgrees = [Bool](repeating: false, count: count)
+        for i in 0..<count {
+            weakEdges[i] = gA[i] > weakLevel || gB[i] > weakLevel
+            // 絵の縁は、端の間違い（片方にだけある草むらなど）で輪郭の強さが 2 枚で違うことがあるので、強さは比べない
+            weakAgrees[i] = gA[i] > weakLevel && gB[i] > weakLevel
+            if gA[i] > level {
+                edges[i] += 1
+                if sB[i] >= gA[i] * 0.5 { agrees[i] += 1 }
+            }
+            if gB[i] > level {
+                edges[i] += 1
+                if sA[i] >= gB[i] * 0.5 { agrees[i] += 1 }
+            }
+        }
+        return EdgeAgreement(edges: edges, agrees: agrees, weakAgrees: weakAgrees, weakEdges: weakEdges)
+    }
+
+    /// A → B の対応 transfer（傾き補正後の画像の座標どうし）で 2 枚の輪郭が一致する部分の境界を求め、A の範囲とする。
+    /// 手がかりの範囲 seed を外側に広げて調べるので、範囲が狭すぎた場合は広がり、
+    /// 絵の外側の余白（輪郭がない）や文字（2 枚で一致しない）は含めない。
+    /// 各辺は区間ごとに境界を探して直線を当てはめるので、遠近の歪みで辺が傾いていても合う。
+    /// - Returns: quad … 傾き補正後の画像上の A の四隅（左上・右上・右下・左下）
+    ///   sideIsLine … 各辺（左・上・右・下）が、まっすぐな線（枠や絵の縁）で決まったか。うまく求められなければ nil
+    private func estimateRegion(source: MTLTexture, transfer: Homography,
+                                seed: CGRect) throws -> (quad: [SIMD2<Double>], sideIsLine: [Bool])? {
+        let sourceW = Double(source.width), sourceH = Double(source.height)
+        guard seed.width >= 16, seed.height >= 16 else { return nil }
+
+        // 1. 各辺を、A と B の両方が画像の内側に収まる範囲で最大 15% 広げる。
+        //    手がかりの範囲がすでに画像からはみ出している（絵が画像の端まである）辺は、収まるまで縮める
+        func inside(_ p: SIMD2<Double>) -> Bool {
+            p.x >= -1 && p.y >= -1 && p.x <= sourceW + 1 && p.y <= sourceH + 1
+        }
+        /// 余白 m（左・上・右・下）で広げた範囲の、辺 side 上の点が A・B とも画像に収まるか（side が nil なら全辺）
+        func fits(_ m: SIMD4<Double>, side: Int? = nil) -> Bool {
+            let x0 = Double(seed.minX) - m[0], y0 = Double(seed.minY) - m[1]
+            let x1 = Double(seed.maxX) + m[2], y1 = Double(seed.maxY) + m[3]
+            return (0...8).allSatisfy { i in
+                let t = Double(i) / 8
+                let edges = [SIMD2(x0, y0 + (y1 - y0) * t), SIMD2(x0 + (x1 - x0) * t, y0),
+                             SIMD2(x1, y0 + (y1 - y0) * t), SIMD2(x0 + (x1 - x0) * t, y1)]
+                return (side.map { [edges[$0]] } ?? edges).allSatisfy { inside($0) && inside(transfer.apply($0)) }
+            }
+        }
+        let sw = Double(seed.width), sh = Double(seed.height)
+        let maxMargin = SIMD4<Double>(sw, sh, sw, sh) * 0.15   // 左・上・右・下
+        var margin = SIMD4<Double>(repeating: 0)
+        for _ in 0..<2 {
+            for side in 0..<4 {
+                // +15%（広げる）から -15%（縮める）まで、収まる最大の余白
+                for step in stride(from: 16, through: -16, by: -1) {
+                    var trial = margin
+                    trial[side] = maxMargin[side] * Double(step) / 16
+                    if fits(trial, side: side) { margin[side] = trial[side]; break }
+                }
+            }
+        }
+        guard fits(margin), sw + margin[0] + margin[2] >= 16, sh + margin[1] + margin[3] >= 16 else { return nil }
+
+        let box = CGRect(x: Double(seed.minX) - margin[0], y: Double(seed.minY) - margin[1],
+                         width: sw + margin[0] + margin[2], height: sh + margin[1] + margin[3])
+        let scale = workScale(forLongSide: Double(max(box.width, box.height)))
+        let ew = max(32, Int((Double(box.width) * scale).rounded()))
+        let eh = max(32, Int((Double(box.height) * scale).rounded()))
+        let sx = Double(box.width) / Double(ew), sy = Double(box.height) / Double(eh)
+        let mapA = Homography(matrix: simd_double3x3(rows: [
+            SIMD3(sx, 0, Double(box.minX)), SIMD3(0, sy, Double(box.minY)), SIMD3(0, 0, 1),
+        ]))
+        let mapB = Homography(matrix: transfer.matrix * mapA.matrix)
+
+        // 2. 広げた範囲で 2 枚の輪郭の一致を調べる
+        let upscale = Float(max(1, scale))
+        // 位置合わせ済みなのでずれは 1 画素程度。許容を広げすぎると、外側の文字など輪郭の密な部分が偶然一致してしまう
+        // （小さい絵を拡大している場合は、ずれも拡大されるので広げる）
+        let tolerance = 2 * Int(upscale.rounded()) + 1
+        let agreement = try edgeAgreement(source: source, mapA: mapA, mapB: mapB, width: ew, height: eh,
+                                          sigma: upscale, tolerance: tolerance)
+        let edges = agreement.edges, agrees = agreement.agrees
+        // 傾いた線も短い区間なら拾えるよう、弱い輪郭は線と直交する向きに ±2 画素広げておく
+        func spread(_ values: [Bool], alongRows: Bool) -> [Bool] {
+            var result = values
+            values.withUnsafeBufferPointer { v in
+                result.withUnsafeMutableBufferPointer { r in
+                    for y in 0..<eh {
+                        let row = y * ew
+                        for d in -2...2 where d != 0 {
+                            if alongRows {
+                                let ny = y + d
+                                guard ny >= 0 && ny < eh else { continue }
+                                let other = ny * ew
+                                for x in 0..<ew where v[other + x] { r[row + x] = true }
+                            } else {
+                                for x in max(0, -d)..<min(ew, ew - d) where v[row + x + d] { r[row + x] = true }
+                            }
+                        }
+                    }
+                }
+            }
+            return result
+        }
+        let weakForRows = (edges: spread(agreement.weakEdges, alongRows: true),
+                           agrees: spread(agreement.weakAgrees, alongRows: true))
+        let weakForColumns = (edges: spread(agreement.weakEdges, alongRows: false),
+                              agrees: spread(agreement.weakAgrees, alongRows: false))
+        debugSink?("map_extent", (0..<(ew * eh)).map { Float(agrees[$0]) * 0.4 + (edges[$0] > agrees[$0] ? 0.2 : 0) }, ew, eh)
+
+        // 3. 線ごとに「一致する輪郭が多い（good）」「一致しない輪郭が多い（bad：文字など）」「輪郭がない」を判定し、
+        //    外側から見て絵が始まる線を境界とする
+        enum Kind { case good, bad, empty }
+        /// lines を outer から inner へ（step 方向に）見て、最初に絵が始まる線。
+        /// isLine … 枠や絵の縁のような、2 枚で一致するまっすぐな線を境界としたか（false なら絵の中身の始まり）
+        func boundary(from outer: Int, to inner: Int, span: ClosedRange<Int>, isRow: Bool) -> (line: Int, isLine: Bool)? {
+            let found = scan(from: outer, to: inner, span: span, isRow: isRow)
+            if let line = found.lines.first, found.content.map({ abs(line - outer) <= abs($0 - outer) + found.window / 2 }) ?? true {
+                return (line, true)
+            }
+            return found.content.map { ($0, false) }
+        }
+        /// lines を outer から inner へ見て、まっすぐな線（枠や絵の縁）の候補（外側から順）と、絵の中身が始まる線を求める
+        func scan(from outer: Int, to inner: Int, span: ClosedRange<Int>,
+                  isRow: Bool) -> (lines: [Int], content: Int?, window: Int) {
+            let index: (Int, Int) -> Int = isRow ? row : column
+            let (weakEdges, weakAgrees) = isRow ? weakForRows : weakForColumns
+            let step = inner >= outer ? 1 : -1
+            let lines = Array(stride(from: outer, through: inner, by: step))
+            guard lines.count >= 3 else { return ([], nil, 0) }
+            var e = [Int](repeating: 0, count: lines.count), m = e, we = e, wm = e
+            for (k, line) in lines.enumerated() {
+                for p in span {
+                    let i = index(line, p)
+                    e[k] += Int(edges[i]); m[k] += Int(agrees[i])
+                    if weakEdges[i] { we[k] += 1 }
+                    if weakAgrees[i] { wm[k] += 1 }
+                }
+            }
+            let minEdges = max(3, span.count / 50)
+            var kinds = [Kind](repeating: .empty, count: lines.count)
+            var strong = [Bool](repeating: false, count: lines.count)
+            for k in lines.indices {
+                // 枠や絵の縁のように、線の大部分で 2 枚の（弱いものも含めた）輪郭が一致する線
+                strong[k] = wm[k] * 5 >= span.count * 3 && Double(wm[k]) >= Double(we[k]) * 0.75
+                let range = max(0, k - 1)...min(lines.count - 1, k + 1)
+                let es = range.reduce(0) { $0 + e[$1] }, ms = range.reduce(0) { $0 + m[$1] }
+                guard es >= minEdges * range.count else { continue }
+                let ratio = Double(ms) / Double(es)
+                kinds[k] = ratio >= 0.5 ? .good : ratio < 0.35 ? .bad : .empty
+            }
+            let window = max(4, lines.count / 12)
+            func counts(after k: Int) -> (good: Int, bad: Int) {
+                var good = 0, bad = 0
+                for j in (k + 1)..<min(lines.count, k + 1 + window) {
+                    if kinds[j] == .good { good += 1 } else if kinds[j] == .bad { bad += 1 }
+                }
+                return (good, bad)
+            }
+            // まっすぐな線（枠や絵の縁）。ただし線の内側が文字など（一致しない輪郭）なら、紙の縁や罫線なので境界としない
+            let lineCandidates = lines.indices.filter { k in
+                guard strong[k] else { return false }
+                let c = counts(after: k)
+                return c.bad <= c.good
+            }
+            // 絵の中身の始まり
+            let content = lines.indices.first { k in
+                guard kinds[k] == .good else { return false }
+                let c = counts(after: k)
+                return c.good >= c.bad * 2 && c.good * 3 >= window
+            }
+            // 太い線は複数の線が続けて候補になるので、続いている所は外側の 1 本だけにする
+            let distinct = lineCandidates.enumerated().filter { $0.offset == 0 || lineCandidates[$0.offset - 1] != $0.element - 1 }
+            return (distinct.map { lines[$0.element] }, content.map { lines[$0] }, window)
+        }
+        func row(_ line: Int, _ p: Int) -> Int { line * ew + p }
+        func column(_ line: Int, _ p: Int) -> Int { p * ew + line }
+
+        // 3a. 大まかな範囲：小さなマスごとに輪郭の一致を判定し、一致するマスがまとまった大きな塊を絵とする。
+        //     絵の外の文字どうしの偶然の一致や紙の縁の線は、まばらだったり細かったりするので塊にならない
+        let cell = max(4, max(ew, eh) / 64)
+        let cw = (ew + cell - 1) / cell, ch = (eh + cell - 1) / cell
+        var cellEdges = [Int](repeating: 0, count: cw * ch), cellAgrees = cellEdges
+        for y in 0..<eh {
+            for x in 0..<ew {
+                let c = (y / cell) * cw + x / cell
+                cellEdges[c] += Int(edges[y * ew + x]); cellAgrees[c] += Int(agrees[y * ew + x])
+            }
+        }
+        let minCellEdges = max(4, cell * cell / 25)
+        // 絵の中ではほぼすべての輪郭が一致し、外側の文字などは偶然の一致が混じる程度なので、一致の割合は高めに求める
+        let good = cellEdges.indices.map { cellEdges[$0] >= minCellEdges && cellAgrees[$0] * 10 >= cellEdges[$0] * 7 }
+        let bad = cellEdges.indices.map { cellEdges[$0] >= minCellEdges && cellAgrees[$0] * 10 < cellEdges[$0] * 4 }
+        // 周りにも一致するマスが多く、一致しないマスが少ないマスだけを残す
+        var picture = [Bool](repeating: false, count: cw * ch)
+        for cy in 0..<ch {
+            for cx in 0..<cw where good[cy * cw + cx] {
+                var goodCount = 0, badCount = 0
+                for ny in max(0, cy - 1)...min(ch - 1, cy + 1) {
+                    for nx in max(0, cx - 1)...min(cw - 1, cx + 1) {
+                        if good[ny * cw + nx] { goodCount += 1 } else if bad[ny * cw + nx] { badCount += 1 }
+                    }
+                }
+                picture[cy * cw + cx] = goodCount >= 4 && goodCount >= badCount * 2
+            }
+        }
+        // クロージングで絵の中の平坦な部分を埋め、オープニングで細い線を消す
+        picture = Self.erode(Self.dilate(picture, width: cw, height: ch, radius: 2), width: cw, height: ch, radius: 2)
+        picture = Self.dilate(Self.erode(picture, width: cw, height: ch, radius: 1), width: cw, height: ch, radius: 1)
+        typealias Component = (count: Int, minX: Int, minY: Int, maxX: Int, maxY: Int)
+        /// 大きな塊（最大の塊の 1/6 以上。絵の中の間違いや平坦な部分で分かれることがある）を合わせた範囲。
+        /// 塊から細く突き出た部分（外側の線が偶然重なったもの）は範囲に含めない
+        func pictureBounds(_ mask: [Bool]) -> Component? {
+            var labels = [Int](repeating: -1, count: cw * ch)
+            var components: [(label: Int, value: Component)] = []
+            for startCell in mask.indices where mask[startCell] && labels[startCell] < 0 {
+                var stack = [startCell]
+                labels[startCell] = startCell
+                var component: Component = (0, cw, ch, 0, 0)
+                while let c = stack.popLast() {
+                    let x = c % cw, y = c / cw
+                    if good[c] { component.count += 1 }
+                    component.minX = min(component.minX, x); component.maxX = max(component.maxX, x)
+                    component.minY = min(component.minY, y); component.maxY = max(component.maxY, y)
+                    for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)]
+                    where nx >= 0 && nx < cw && ny >= 0 && ny < ch && mask[ny * cw + nx] && labels[ny * cw + nx] < 0 {
+                        labels[ny * cw + nx] = startCell
+                        stack.append(ny * cw + nx)
+                    }
+                }
+                components.append((startCell, component))
+            }
+            guard let largest = components.map(\.value.count).max(), largest > 0 else { return nil }
+            let selected = components.filter { $0.value.count * 6 >= largest }
+            let selectedLabels = Set(selected.map(\.label))
+            var result: Component = (selected.reduce(0) { $0 + $1.value.count },
+                                     selected.map(\.value.minX).min()!, selected.map(\.value.minY).min()!,
+                                     selected.map(\.value.maxX).max()!, selected.map(\.value.maxY).max()!)
+            // 行・列ごとの塊のマス数が、中ほどの行・列の 1/10 に満たない外側の行・列を除く
+            // （絵の端の図形がまばらな部分は残す）
+            func trimmed(_ counts: [Int], from lower: Int, to upper: Int) -> (Int, Int) {
+                let sorted = counts[lower...upper].sorted()
+                let limit = max(1, sorted[sorted.count / 2] / 10)
+                var lo = lower, hi = upper
+                while lo < hi && counts[lo] < limit { lo += 1 }
+                while hi > lo && counts[hi] < limit { hi -= 1 }
+                return (lo, hi)
+            }
+            var rowCounts = [Int](repeating: 0, count: ch), columnCounts = [Int](repeating: 0, count: cw)
+            for c in labels.indices where selectedLabels.contains(labels[c]) {
+                rowCounts[c / cw] += 1
+                columnCounts[c % cw] += 1
+            }
+            (result.minY, result.maxY) = trimmed(rowCounts, from: result.minY, to: result.maxY)
+            (result.minX, result.maxX) = trimmed(columnCounts, from: result.minX, to: result.maxX)
+            return result
+        }
+        guard let best = pictureBounds(picture), best.maxX - best.minX >= 3, best.maxY - best.minY >= 3 else { return nil }
+        let columns = (best.minX * cell)...min(ew - 1, (best.maxX + 1) * cell - 1)
+        let rows = (best.minY * cell)...min(eh - 1, (best.maxY + 1) * cell - 1)
+
+        // 3b. 各辺を区間に分けて境界を探し直し、直線を当てはめる（across = a·along + b）。
+        //     絵の中身の始まりは凸凹しているので、まっすぐな線（枠や絵の縁）が見つかった区間が多い辺だけ傾きを付ける
+        let segments = 10
+        /// isLine … まっすぐな線（枠や絵の縁）を当てはめたか（false なら絵の中身の始まり）
+        func fitSide(edge: Int, isRow: Bool, outward: Int, span: ClosedRange<Int>) -> (a: Double, b: Double, isLine: Bool) {
+            let lines = isRow ? eh : ew
+            // マスの大きさによる誤差と、辺の傾きの分だけ前後を探す。
+            // 絵の端に平坦な部分があると大まかな範囲が狭くなるので、外側は広めに探す
+            let outer = min(max(edge + outward * (2 * cell + Int(Double(span.count) * 0.25)), 0), lines - 1)
+            let inner = min(max(edge - outward * (2 * cell + Int(Double(span.count) * 0.04)), 0), lines - 1)
+            // 区間ごとの、まっすぐな線の候補（区間の中央, 線の位置）。1 つの区間に複数あってもよい
+            var points: [(segment: Int, p: SIMD2<Double>)] = []
+            for k in 0..<segments {
+                let lo = span.lowerBound + span.count * k / segments
+                let hi = span.lowerBound + span.count * (k + 1) / segments - 1
+                guard hi - lo >= 4 else { continue }
+                for line in scan(from: outer, to: inner, span: lo...hi, isRow: isRow).lines {
+                    points.append((k, SIMD2(Double(lo + hi) / 2, Double(line))))
+                }
+            }
+            // まっすぐな線が見つからない辺は、大まかな範囲の端の近く（マスの大きさと辺の傾きの分）で絵の中身が始まる位置にする
+            // （外側まで探すと、外側の文字どうしの偶然の一致を絵の中身とみなしてしまう）
+            let slack = min(max(edge + outward * (2 * cell + Int(Double(span.count) * 0.04)), 0), lines - 1)
+            let fallback = (a: 0.0, b: Double(boundary(from: slack, to: inner, span: span, isRow: isRow)?.line ?? edge), isLine: false)
+            // 別の区間の 2 つの候補を通る直線のうち、最も多くの区間の候補が近くに乗るもの（同数なら大まかな範囲の端に近いもの）を選び
+            // （絵の中の図形の輪郭や、外側の線の偶然の一致を除く）、その候補で当てはめ直す。
+            // 7 割以上の区間が辺全体にわたって 1 本の直線に乗らなければ、辺を水平・垂直のままにする
+            let limit = max(2, Double(span.count) * 0.004)
+            var best: [SIMD2<Double>] = [], bestDistance = Double.infinity
+            let center = Double(span.lowerBound + span.upperBound) / 2
+            for i in points.indices {
+                for j in points.indices where points[j].segment > points[i].segment {
+                    guard let line = Self.fitLine([points[i].p, points[j].p]), abs(line.a) < 0.1 else { continue }
+                    var support: [Int: SIMD2<Double>] = [:]
+                    for point in points where abs(point.p.y - (line.a * point.p.x + line.b)) <= limit {
+                        if support[point.segment] == nil { support[point.segment] = point.p }
+                    }
+                    let distance = abs(line.a * center + line.b - Double(edge))
+                    if support.count > best.count || (support.count == best.count && distance < bestDistance) {
+                        best = Array(support.values)
+                        bestDistance = distance
+                    }
+                }
+            }
+            let extent = (best.map(\.x).max() ?? 0) - (best.map(\.x).min() ?? 0)
+            guard best.count * 10 >= segments * 7, extent >= Double(span.count) * 0.6,
+                  let line = Self.fitLine(best), abs(line.a) < 0.1 else { return fallback }
+            // 線の外側にも一致する輪郭（絵の中身）が内側と同じくらいあるなら、絵の中の図形の輪郭が偶然並んだもの
+            let depth = 2 * cell
+            var outside = 0, insideCount = 0
+            for p in span {
+                let across = Int((line.a * Double(p) + line.b).rounded())
+                for k in 3...(depth + 2) {
+                    for (offset, isOutside) in [(outward * k, true), (-outward * k, false)] {
+                        let q = across + offset
+                        guard q >= 0 && q < lines else { continue }
+                        let m = Int(agrees[isRow ? q * ew + p : p * ew + q])
+                        if isOutside { outside += m } else { insideCount += m }
+                    }
+                }
+            }
+            guard outside * 2 < insideCount else { return fallback }
+            return (line.a, line.b, true)
+        }
+        var top = fitSide(edge: rows.lowerBound, isRow: true, outward: -1, span: columns)
+        var bottom = fitSide(edge: rows.upperBound, isRow: true, outward: 1, span: columns)
+        var left = fitSide(edge: columns.lowerBound, isRow: false, outward: -1, span: rows)
+        var right = fitSide(edge: columns.upperBound, isRow: false, outward: 1, span: rows)
+        // 画像の端に阻まれて広げきれなかった辺で、絵の中身の始まりからその端までが近いか、輪郭のない平坦な部分だけなら、
+        // 絵が画像の端まで続いているとみなす（画像の端には境界の線が写らないので、中身の始まりで止まってしまう。
+        // 余白を少し含めるほうが、絵の端を切り落として間違いを見落とすより良い）
+        func snapped(_ line: (a: Double, b: Double, isLine: Bool), side: Int, boxEdge: Double, along: ClosedRange<Int>,
+                     size: Int) -> (a: Double, b: Double, isLine: Bool) {
+            guard !line.isLine, margin[side] < maxMargin[side] * 0.99 else { return line }
+            let position = Int(line.b.rounded())
+            let gap = abs(Double(position) - boxEdge)
+            if gap <= Double(cell) + Double(size) * 0.04 { return (0, boxEdge, false) }
+            guard gap <= Double(size) * 0.12 else { return line }
+            // 間にある一致しない輪郭（外側の文字など）の数
+            let lo = min(position, Int(boxEdge)), hi = max(position, Int(boxEdge))
+            var disagreeing = 0
+            for across in lo...hi {
+                for p in along {
+                    let i = side % 2 == 0 ? p * ew + across : across * ew + p
+                    disagreeing += Int(edges[i] - agrees[i])
+                }
+            }
+            return disagreeing * 200 <= (hi - lo + 1) * along.count ? (0, boxEdge, false) : line
+        }
+        left = snapped(left, side: 0, boxEdge: 0, along: rows, size: ew)
+        top = snapped(top, side: 1, boxEdge: 0, along: columns, size: eh)
+        right = snapped(right, side: 2, boxEdge: Double(ew - 1), along: rows, size: ew)
+        bottom = snapped(bottom, side: 3, boxEdge: Double(eh - 1), along: columns, size: eh)
+        // 下辺・右辺は境界の線の外側（+1）を範囲の端とする
+        func corner(_ horizontal: (a: Double, b: Double, isLine: Bool), _ vertical: (a: Double, b: Double, isLine: Bool),
+                    dy: Double, dx: Double) -> SIMD2<Double> {
+            // y = a1·x + b1, x = a2·y + b2 の交点
+            let (a1, b1) = (horizontal.a, horizontal.b + dy), (a2, b2) = (vertical.a, vertical.b + dx)
+            let x = (a2 * b1 + b2) / (1 - a1 * a2)
+            return SIMD2(x, a1 * x + b1)
+        }
+        let quad = [corner(top, left, dy: 0, dx: 0), corner(top, right, dy: 0, dx: 1),
+                    corner(bottom, right, dy: 1, dx: 1), corner(bottom, left, dy: 1, dx: 0)]
+
+        // 手がかりの範囲から大きく変わる場合は、誤判定とみなして使わない
+        let area = Self.area(of: quad) * sx * sy
+        guard area >= sw * sh * 0.3, area <= sw * sh * 1.7 else { return nil }
+        return (quad.map(mapA.apply), [left.isLine, top.isLine, right.isLine, bottom.isLine])
+    }
+
+    /// 最小二乗で y = a·x + b を当てはめる
+    private static func fitLine(_ points: [SIMD2<Double>]) -> (a: Double, b: Double)? {
+        guard points.count >= 2 else { return nil }
+        let n = Double(points.count)
+        let mx = points.reduce(0) { $0 + $1.x } / n, my = points.reduce(0) { $0 + $1.y } / n
+        let sxx = points.reduce(0) { $0 + ($1.x - mx) * ($1.x - mx) }
+        let sxy = points.reduce(0) { $0 + ($1.x - mx) * ($1.y - my) }
+        guard sxx > 1e-9 else { return nil }
+        let a = sxy / sxx
+        return (a, my - a * mx)
+    }
+
+    /// 四角形の面積（靴ひも公式）
+    private static func area(of quad: [SIMD2<Double>]) -> Double {
+        abs(quad.indices.reduce(0) { sum, i in
+            let p = quad[i], q = quad[(i + 1) % quad.count]
+            return sum + p.x * q.y - q.x * p.y
+        }) / 2
     }
 
     // MARK: - 2. 位置合わせ（Vision）

@@ -60,7 +60,19 @@ struct SeededGenerator: RandomNumberGenerator {
     }
 }
 
-func makeSyntheticPuzzle(vertical: Bool, hard: Bool, seed: UInt64) -> (CGImage, [CGPoint]) {
+/// 生成する紙面の種類
+/// - framed   : 枠のある 2 枚の絵（素直な配置）
+/// - hard     : 枠なしの絵・周囲の文字風の模様・回転と遠近の歪み
+/// - adjacent : 枠なしの絵が細い隙間で隣り合う（ネットの画像のスクショなど）。下地は色付き
+/// - photo    : 角丸の枠の絵を紙ごと撮影したもの（文字・回転・遠近の歪み）
+/// - screenshot : 枠なしの絵が画像の端いっぱいまであり、細い白い隙間で隣り合う（ネットの画像そのもの）
+enum Layout: String, CaseIterable { case framed, hard, adjacent, photo, screenshot }
+
+/// - Returns: 画像, 絵 A 内の正解（元画像の座標）, 2 つの絵の正しい範囲（元画像の座標の四隅：左上・右上・右下・左下）
+func makeSyntheticPuzzle(vertical: Bool, layout: Layout, seed: UInt64) -> (CGImage, [CGPoint], [[CGPoint]]) {
+
+    let framed = layout == .framed || layout == .photo
+    let distorted = layout == .hard || layout == .photo
     var rng = SeededGenerator(state: seed)
     let pic = CGSize(width: 600, height: 450)
     var shapes: [Shape] = []
@@ -96,21 +108,44 @@ func makeSyntheticPuzzle(vertical: Bool, hard: Bool, seed: UInt64) -> (CGImage, 
         shapes.append(grass)
         truth.append(CGPoint(x: grass.rect.midX, y: grass.rect.midY))
     }
-    let a = makePictureImage(shapes: shapes, size: pic, framed: !hard)
-    let b = makePictureImage(shapes: modified, size: pic, framed: !hard)
+    let a = makePictureImage(shapes: shapes, size: pic, framed: framed)
+    let b = makePictureImage(shapes: modified, size: pic, framed: framed)
 
-    let page = vertical ? CGSize(width: 800, height: 1150) : CGSize(width: 1450, height: 700)
+    let page: CGSize
+    switch layout {
+    case .adjacent: page = vertical ? CGSize(width: 640, height: 960) : CGSize(width: 1260, height: 500)
+    case .screenshot: page = vertical ? CGSize(width: pic.width, height: pic.height * 2 + 10)
+                                      : CGSize(width: pic.width * 2 + 10, height: pic.height)
+    default: page = vertical ? CGSize(width: 800, height: 1150) : CGSize(width: 1450, height: 700)
+    }
     let ctx = CGContext(data: nil, width: Int(page.width), height: Int(page.height), bitsPerComponent: 8,
                         bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
                         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
     ctx.translateBy(x: 0, y: page.height); ctx.scaleBy(x: 1, y: -1)
-    ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+    if layout == .adjacent {
+        ctx.setFillColor(red: 0.55, green: 0.75, blue: 0.95, alpha: 1)
+    } else {
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+    }
     ctx.fill(CGRect(origin: .zero, size: page))
-    ctx.setFillColor(red: 0.2, green: 0.2, blue: 0.2, alpha: 1)
-    ctx.fill(CGRect(x: 80, y: 20, width: 400, height: 30))   // タイトル風の帯
+    if layout != .adjacent && layout != .screenshot {
+        ctx.setFillColor(red: 0.2, green: 0.2, blue: 0.2, alpha: 1)
+        ctx.fill(CGRect(x: 80, y: 20, width: 400, height: 30))   // タイトル風の帯
+    }
 
-    let originA = vertical ? CGPoint(x: 100, y: 70) : CGPoint(x: 60, y: 120)
-    let originB = vertical ? CGPoint(x: 95, y: 620) : CGPoint(x: 760, y: 128)
+    let originA: CGPoint, originB: CGPoint
+    if layout == .screenshot {
+        originA = .zero
+        originB = vertical ? CGPoint(x: 0, y: pic.height + 10) : CGPoint(x: pic.width + 10, y: 0)
+    } else if layout == .adjacent {
+        originA = vertical ? CGPoint(x: 20, y: 25) : CGPoint(x: 25, y: 25)
+        originB = vertical ? CGPoint(x: 20, y: 25 + pic.height + 8) : CGPoint(x: 25 + pic.width + 8, y: 25)
+    } else {
+        originA = vertical ? CGPoint(x: 100, y: 70) : CGPoint(x: 60, y: 120)
+        originB = vertical ? CGPoint(x: 95, y: 620) : CGPoint(x: 760, y: 128)
+    }
+    let rotationB: CGFloat = layout == .adjacent || layout == .screenshot ? 0 : 0.6 * .pi / 180
+    let scaleB: CGFloat = layout == .adjacent || layout == .screenshot ? 1 : 1.015
     func place(_ image: CGImage, at origin: CGPoint, rotation: CGFloat, scale: CGFloat) {
         ctx.saveGState()
         ctx.translateBy(x: origin.x + pic.width / 2, y: origin.y + pic.height / 2)
@@ -120,9 +155,18 @@ func makeSyntheticPuzzle(vertical: Bool, hard: Bool, seed: UInt64) -> (CGImage, 
         ctx.restoreGState()
     }
     place(a, at: originA, rotation: 0, scale: 1)
-    place(b, at: originB, rotation: 0.6 * .pi / 180, scale: 1.015)
+    place(b, at: originB, rotation: rotationB, scale: scaleB)
+    func corners(origin: CGPoint, rotation: CGFloat, scale: CGFloat) -> [CGPoint] {
+        let c = cos(rotation), s = sin(rotation)
+        let center = CGPoint(x: origin.x + pic.width / 2, y: origin.y + pic.height / 2)
+        return [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map { sx, sy in
+            let x = sx * pic.width / 2 * scale, y = sy * pic.height / 2 * scale
+            return CGPoint(x: center.x + c * x - s * y, y: center.y + s * x + c * y)
+        }
+    }
+    var regions = [corners(origin: originA, rotation: 0, scale: 1), corners(origin: originB, rotation: rotationB, scale: scaleB)]
 
-    if hard {
+    if layout == .hard || layout == .photo {
         // 絵の周囲に文字風の小さな模様（2 つの絵で共通しない）
         let pictures = [CGRect(origin: originA, size: pic), CGRect(origin: originB, size: pic)].map { $0.insetBy(dx: -6, dy: -6) }
         ctx.setFillColor(red: 0.15, green: 0.15, blue: 0.15, alpha: 1)
@@ -145,7 +189,7 @@ func makeSyntheticPuzzle(vertical: Bool, hard: Bool, seed: UInt64) -> (CGImage, 
 
     var image = ctx.makeImage()!
     var points = truth.map { CGPoint(x: $0.x + originA.x, y: $0.y + originA.y) }
-    if hard {
+    if distorted {
         // 紙面全体に回転（3.5°）と射影変換（カメラの傾き）をかける
         let w = page.width, h = page.height
         let angle = 3.5 * Double.pi / 180, c = cos(angle), s = sin(angle)
@@ -155,13 +199,15 @@ func makeSyntheticPuzzle(vertical: Bool, hard: Bool, seed: UInt64) -> (CGImage, 
                                                 SIMD3(0.06 / w, 0.08 / h, 1)])
         let homography = perspective * rotation
         image = applyPerspective(image, homography: homography)
-        points = points.map { p in
+        func warp(_ p: CGPoint) -> CGPoint {
             let q = homography * SIMD3(Double(p.x), Double(p.y), 1)
             return CGPoint(x: q.x / q.z, y: q.y / q.z)
         }
+        points = points.map(warp)
+        regions = regions.map { $0.map(warp) }
     }
     image = addNoise(image)
-    return (image, points)
+    return (image, points, regions)
 }
 
 /// 出力座標 q = H·p となるように画像を射影変換する（逆写像 + 双線形補間）
@@ -230,7 +276,7 @@ var debugName = ""
 detector.debugSink = { name, values, width, height in
     guard !debugName.isEmpty else { return }
     guard name == "difference" || name.hasPrefix("map_") else {
-        print("   [\(name)] \(width)x\(height): " + values.map { String(format: "%.1f", $0) }.joined(separator: " "))
+        print("   [\(name)] \(width)x\(height): " + values.map { String(format: "%.3f", $0) }.joined(separator: " "))
         return
     }
     let gain: Float = name == "difference" ? 2 : 1
@@ -243,9 +289,10 @@ detector.debugSink = { name, values, width, height in
 }
 let sensitivity = Float(ProcessInfo.processInfo.environment["SENSITIVITY"] ?? "") ?? 0.5
 
-/// - Returns: (正解のうち検出できた数, 誤検出数, 処理時間)
 @discardableResult
-func report(_ name: String, image: CGImage, truth: [CGPoint]?, verbose: Bool = true) throws -> (Int, Int, Double) {
+/// - Returns: (正解のうち検出できた数, 誤検出数, 処理時間, 範囲の四隅のずれの最大値（絵の対角線に対する割合）)
+func report(_ name: String, image: CGImage, truth: [CGPoint]?, truthRegions: [[CGPoint]]? = nil,
+            verbose: Bool = true) throws -> (Int, Int, Double, Double) {
     debugName = verbose ? name : ""
     // QUAD_A / QUAD_B="x,y x,y x,y x,y"（左上・右上・右下・左下）でユーザーの範囲指定を再現する
     func quad(_ key: String) -> [CGPoint]? {
@@ -269,6 +316,28 @@ func report(_ name: String, image: CGImage, truth: [CGPoint]?, verbose: Bool = t
         for d in result.differences {
             print(String(format: "   diff #%d (%.0f,%.0f) 元画像A=(%.0f,%.0f) r=%.0f score=%.1f", d.id,
                          d.center.x, d.center.y, d.sourceCenterA.x, d.sourceCenterA.y, d.radius, d.score))
+        }
+    }
+    // 自動で求めた範囲（傾き補正後の座標）を元画像の座標に戻して、正しい範囲と比べる
+    var regionError = 0.0
+    if let truthRegions {
+        let angle = result.rotationDegrees * Double.pi / 180, c = cos(angle), s = sin(angle)
+        let cx = Double(image.width) / 2, cy = Double(image.height) / 2
+        func original(_ p: CGPoint) -> CGPoint {
+            let x = Double(p.x) - cx, y = Double(p.y) - cy
+            return CGPoint(x: c * x - s * y + cx, y: s * x + c * y + cy)
+        }
+        let found = [result.regionA.map(original), result.regionB.map(original)]
+        var errors: [Double] = []
+        for (f, t) in zip(found, truthRegions) {
+            let diagonal = hypot(t[2].x - t[0].x, t[2].y - t[0].y)
+            errors.append(zip(f, t).map { hypot($0.x - $1.x, $0.y - $1.y) }.max()! / diagonal)
+        }
+        regionError = errors.max()!
+        if verbose {
+            print(String(format: "   範囲のずれ A %.1f%%  B %.1f%%（四隅の最大、対角線比）", errors[0] * 100, errors[1] * 100))
+            print("   正しい範囲A=\(truthRegions[0].map { "(\(Int($0.x)),\(Int($0.y)))" })")
+            print("   検出範囲A  =\(found[0].map { "(\(Int($0.x)),\(Int($0.y)))" })")
         }
     }
     var hits = 0, falsePositives = 0
@@ -329,7 +398,7 @@ func report(_ name: String, image: CGImage, truth: [CGPoint]?, verbose: Bool = t
         savePNG(result.alignedA, outputDir.appendingPathComponent("\(name)_A.png").path)
         savePNG(result.alignedB, outputDir.appendingPathComponent("\(name)_B.png").path)
     }
-    return (hits, falsePositives, result.elapsed)
+    return (hits, falsePositives, result.elapsed, regionError)
 }
 
 if args.count > 2 {
@@ -339,20 +408,25 @@ if args.count > 2 {
     }
 } else {
     let trials = Int(ProcessInfo.processInfo.environment["TRIALS"] ?? "") ?? 10
-    for (vertical, hard) in [(false, false), (true, false), (false, true), (true, true)] {
-        let name = (hard ? "hard_" : "synthetic_") + (vertical ? "vertical" : "horizontal")
+    let layouts = ProcessInfo.processInfo.environment["LAYOUT"].map { $0.split(separator: ",").compactMap { Layout(rawValue: String($0)) } }
+        ?? Layout.allCases
+    for layout in layouts {
+      for vertical in [false, true] {
+        let name = "\(layout.rawValue)_" + (vertical ? "vertical" : "horizontal")
         var hits = 0, total = 0, falsePositives = 0, failures = 0, elapsed = 0.0
+        var regionErrors: [Double] = []
         let onlySeed = UInt64(ProcessInfo.processInfo.environment["SEED"] ?? "")
         for trial in 0..<trials {
             let seed = onlySeed ?? UInt64(trial + 1)
-            let (image, truth) = makeSyntheticPuzzle(vertical: vertical, hard: hard, seed: seed)
+            let (image, truth, truthRegions) = makeSyntheticPuzzle(vertical: vertical, layout: layout, seed: seed)
             let verbose = onlySeed != nil
             if verbose { savePNG(image, outputDir.appendingPathComponent("\(name).png").path) }
             do {
-                let r = try report(name, image: image, truth: truth, verbose: verbose)
+                let r = try report(name, image: image, truth: truth, truthRegions: truthRegions, verbose: verbose)
                 hits += r.0; falsePositives += r.1; elapsed += r.2
-                if r.0 < truth.count || r.1 > 0 {
-                    print("   seed \(seed): 正解 \(r.0)/\(truth.count) 誤検出 \(r.1)")
+                regionErrors.append(r.3)
+                if r.0 < truth.count || r.1 > 0 || r.3 > 0.03 {
+                    print(String(format: "   seed %d: 正解 %d/%d 誤検出 %d 範囲のずれ %.1f%%", seed, r.0, truth.count, r.1, r.3 * 100))
                 }
             } catch {
                 failures += 1
@@ -361,8 +435,10 @@ if args.count > 2 {
             total += truth.count
             if onlySeed != nil { break }
         }
-        print(String(format: "## %@: %d 試行  検出率 %d/%d  誤検出 %d  領域検出失敗 %d  平均 %.1f ms",
-                     name, trials, hits, total, falsePositives, failures,
-                     elapsed / Double(max(1, trials - failures)) * 1000))
+        let meanRegion = regionErrors.reduce(0, +) / Double(max(1, regionErrors.count))
+        print(String(format: "## %@: %d 試行  検出率 %d/%d  誤検出 %d  領域検出失敗 %d  範囲のずれ 平均 %.1f%% 最大 %.1f%%  平均 %.1f ms",
+                     name, trials, hits, total, falsePositives, failures, meanRegion * 100,
+                     (regionErrors.max() ?? 0) * 100, elapsed / Double(max(1, trials - failures)) * 1000))
+      }
     }
 }
